@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>WeFix Garage</title>
+<style>
+  body { font-family: Arial, sans-serif; margin: 20px; }
+  table { border-collapse: collapse; margin: 10px 0; }
+  th, td { border: 1px solid #999; padding: 4px 8px; text-align: left; }
+  input, select, button { margin: 2px; }
+  .box { border: 1px solid #999; padding: 10px; margin: 10px 0; }
+  .warn { color: #b00000; }
+  @media print { .noprint { display: none; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1 class="noprint">WeFix Garage</h1>
+  <p v-if="message" class="noprint"><b>{{ message }}</b></p>
+
+  <!-- ================= LOGIN AND CUSTOMER REGISTRATION ================= -->
+  <div v-if="!user">
+    <h2>Log in</h2>
+    <form @submit.prevent="doLogin">
+      <input v-model="loginForm.username" placeholder="Username or email" required>
+      <input v-model="loginForm.password" type="password" placeholder="Password" required>
+      <button>Log in</button>
+    </form>
+
+    <h2>New customer registration</h2>
+    <form @submit.prevent="register">
+      <input v-model="reg.name" placeholder="Name" required>
+      <input v-model="reg.email" type="email" placeholder="Email" required>
+      <input v-model="reg.phone" placeholder="Phone">
+      <input v-model="reg.address" placeholder="Address">
+      <input v-model="reg.password" type="password" placeholder="Password" required>
+      <button>Register</button>
+    </form>
+  </div>
+
+  <!-- ================= INVOICE (shown on its own so it prints cleanly) ================= -->
+  <div v-else-if="invoice">
+    <h2>WeFix Garage - Invoice for service #{{ invoice.service.id }}</h2>
+    <p>{{ invoice.service.customer }}<br>{{ invoice.service.address }}</p>
+    <p>Vehicle: {{ invoice.service.registration }} {{ invoice.service.model }}<br>
+       Date: {{ invoice.service.completed_date || invoice.service.booked_date }}</p>
+    <p>Work: {{ invoice.service.description }}
+       <span v-if="invoice.service.summary"> - {{ invoice.service.summary }}</span></p>
+    <table>
+      <tr><th>Part no.</th><th>Part</th><th>Qty</th><th>Unit price</th><th>Sub-total</th></tr>
+      <tr v-for="l in invoice.lines" :key="l.id">
+        <td>{{ l.part_number }}</td>
+        <td>{{ l.name }}</td>
+        <td>{{ l.quantity }}</td>
+        <td>{{ money(l.unit_price) }}</td>
+        <td>{{ money(l.subtotal) }} <span v-if="l.guarantee">(under guarantee)</span></td>
+      </tr>
+      <tr>
+        <td colspan="4">Labour: {{ invoice.service.hours }} hours at
+          {{ money(invoice.service.labour_rate) }} per hour</td>
+        <td>{{ money(invoice.labour) }}</td>
+      </tr>
+      <tr><th colspan="4">Total</th><th>{{ money(invoice.total) }}</th></tr>
+    </table>
+    <p>Paid: {{ invoice.service.paid ? 'Yes' : 'No' }}</p>
+    <p class="noprint">
+      <button @click="printPage">Print</button>
+      <button v-if="can('services') && !invoice.service.paid" @click="pay">Record payment</button>
+      <button @click="invoice = null">Back</button>
+    </p>
+  </div>
+
+  <!-- ================= MAIN SYSTEM ================= -->
+  <div v-else>
+    <p>Logged in as {{ user.name }}
+      ({{ isStaff ? user.role + ', ' + accessLevels[user.access] : 'customer' }})
+      <button @click="logout">Log out</button></p>
+
+    <!-- ---------- Dashboard (always at the top) ---------- -->
+    <div class="box">
+      <h2>Dashboard</h2>
+      <div v-if="isStaff">
+        <p>Services by status:
+          <span v-for="s in dashboard.statuses" :key="s.status">{{ s.status }}: {{ s.n }} &nbsp; </span>
+          <span v-if="!dashboard.statuses.length">none yet</span></p>
+        <p v-for="s in onHold" :key="'h' + s.id" class="warn">
+          ON HOLD: service #{{ s.id }} ({{ s.registration }}) - reception to advise
+          {{ s.customer }} {{ s.phone }}</p>
+        <p v-for="s in ready" :key="'r' + s.id">
+          READY: service #{{ s.id }} ({{ s.registration }}) - advise {{ s.customer }}
+          {{ s.phone }} that the vehicle can be collected</p>
+        <p v-for="p in dashboard.lowStock" :key="p.part_number" class="warn">
+          RE-ORDER: {{ p.part_number }} {{ p.name }} - stock {{ p.stock }}
+          (re-order level {{ p.reorder_level }})</p>
+      </div>
+      <div v-else>
+        <p v-for="s in current" :key="s.id">
+          Service #{{ s.id }} for {{ s.registration }}: <b>{{ s.status }}</b></p>
+        <p v-if="!current.length">You have no current services.</p>
+      </div>
+    </div>
+
+    <!-- ---------- Menu ---------- -->
+    <p>
+      <button v-for="t in tabs" :key="t[0]" @click="tab = t[0]" :disabled="tab === t[0]">
+        {{ t[1] }}</button>
+    </p>
+
+    <!-- ---------- Services ---------- -->
+    <div v-if="tab === 'services'">
+      <h2>Services</h2>
+      <form v-if="can('services') || !isStaff" @submit.prevent="saveForm('services')">
+        Vehicle:
+        <select v-model="forms.services.vehicle_id" :disabled="!!forms.services.id" required>
+          <option v-for="x in vehicles" :key="x.id" :value="x.id">
+            {{ x.registration }} ({{ x.customer }})</option>
+        </select>
+        <input v-model="forms.services.description" placeholder="Service or repair requested"
+          size="40" required>
+        <input v-model="forms.services.booked_date" type="date" required>
+        <button>{{ forms.services.id ? 'Update booking' : 'Book service' }}</button>
+        <button type="button" @click="forms.services = {}">Clear</button>
+      </form>
+
+      <table>
+        <tr><th>No.</th><th>Date</th><th>Vehicle</th><th>Customer</th><th>Request</th>
+          <th>Status</th><th>Paid</th><th></th></tr>
+        <tr v-for="s in services" :key="s.id">
+          <td>{{ s.id }}</td>
+          <td>{{ s.booked_date }}</td>
+          <td>{{ s.registration }}</td>
+          <td>{{ s.customer }}</td>
+          <td>{{ s.description }}</td>
+          <td>{{ s.status }}</td>
+          <td>{{ s.paid ? 'Yes' : 'No' }}</td>
+          <td>
+            <button v-if="isStaff" @click="openService(s)">Open</button>
+            <button v-if="can('services') || (!isStaff && s.status === 'Booked')"
+              @click="edit('services', s)">Edit</button>
+            <button v-if="can('services')" @click="remove('services', s.id)">Delete</button>
+            <button @click="showInvoice(s.id)">Invoice</button>
+          </td>
+        </tr>
+      </table>
+
+      <!-- Details of one service, used by the technicians -->
+      <div class="box" v-if="selected && isStaff">
+        <h3>Service #{{ selected.id }} - {{ selected.registration }} {{ selected.model }}
+          ({{ selected.customer }})</h3>
+        <p>Request: {{ selected.description }}</p>
+
+        <form v-if="can('work') || can('services')" @submit.prevent="saveProgress">
+          Status:
+          <select v-model="selected.status">
+            <option v-for="s in statuses" :key="s">{{ s }}</option>
+          </select>
+          Man-hours: <input v-model.number="selected.hours" type="number" step="0.25" min="0">
+          Rate per hour: <input v-model.number="selected.labour_rate" type="number" step="0.01" min="0">
+          <br>
+          Summary of work: <input v-model="selected.summary" size="60">
+          <button>Save progress</button>
+        </form>
+
+        <h4>Parts</h4>
+        <form v-if="can('work')" @submit.prevent="addPart">
+          <select v-model="partLine.part_id" required>
+            <option v-for="p in parts" :key="p.id" :value="p.id">
+              {{ p.part_number }} {{ p.name }} - {{ money(p.price) }} (stock {{ p.stock }})</option>
+          </select>
+          Qty: <input v-model.number="partLine.quantity" type="number" min="1" required>
+          <select v-model="partLine.stage">
+            <option value="required">Required (inspection)</option>
+            <option value="fitted">Fitted</option>
+          </select>
+          <button>Add part</button>
+        </form>
+        <table>
+          <tr><th>Stage</th><th>Part no.</th><th>Part</th><th>Qty</th><th>Unit price</th>
+            <th>Date fitted</th><th></th></tr>
+          <tr v-for="l in serviceParts" :key="l.id">
+            <td>{{ l.stage }}</td>
+            <td>{{ l.part_number }}</td>
+            <td>{{ l.name }}</td>
+            <td>{{ l.quantity }}</td>
+            <td>{{ money(l.unit_price) }}</td>
+            <td>{{ l.fitted_date }}</td>
+            <td><button v-if="can('work')" @click="remove('service-parts', l.id)">Remove</button></td>
+          </tr>
+        </table>
+        <button @click="selected = null">Close</button>
+      </div>
+    </div>
+
+    <!-- ---------- Customers ---------- -->
+    <div v-if="tab === 'customers'">
+      <h2>{{ isStaff ? 'Customers' : 'My details' }}</h2>
+      <form v-if="can('customers') || forms.customers.id" @submit.prevent="saveForm('customers')">
+        <input v-model="forms.customers.name" placeholder="Name" required>
+        <input v-model="forms.customers.email" type="email" placeholder="Email" required>
+        <input v-model="forms.customers.phone" placeholder="Phone">
+        <input v-model="forms.customers.address" placeholder="Address">
+        <input v-model="forms.customers.password" type="password"
+          placeholder="Password (for online access)">
+        <button>{{ forms.customers.id ? 'Update' : 'Add customer' }}</button>
+        <button type="button" @click="forms.customers = {}">Clear</button>
+      </form>
+      <table>
+        <tr><th>Name</th><th>Email</th><th>Phone</th><th>Address</th><th></th></tr>
+        <tr v-for="c in customers" :key="c.id">
+          <td>{{ c.name }}</td>
+          <td>{{ c.email }}</td>
+          <td>{{ c.phone }}</td>
+          <td>{{ c.address }}</td>
+          <td>
+            <button v-if="can('customers') || !isStaff" @click="edit('customers', c)">Edit</button>
+            <button v-if="can('customers')" @click="remove('customers', c.id)">Delete</button>
+          </td>
+        </tr>
+      </table>
+    </div>
+
+    <!-- ---------- Vehicles ---------- -->
+    <div v-if="tab === 'vehicles'">
+      <h2>{{ isStaff ? 'Vehicles' : 'My vehicles' }}</h2>
+      <form v-if="can('customers') || !isStaff" @submit.prevent="saveForm('vehicles')">
+        <span v-if="isStaff">Customer:
+          <select v-model="forms.vehicles.customer_id" required>
+            <option v-for="c in customers" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+        </span>
+        <input v-model="forms.vehicles.registration" placeholder="Registration" required>
+        <input v-model="forms.vehicles.model" placeholder="Model">
+        <input v-model.number="forms.vehicles.year" type="number" placeholder="Year">
+        <button>{{ forms.vehicles.id ? 'Update' : 'Add vehicle' }}</button>
+        <button type="button" @click="forms.vehicles = {}">Clear</button>
+      </form>
+      <table>
+        <tr><th>Registration</th><th>Model</th><th>Year</th><th>Customer</th><th></th></tr>
+        <tr v-for="x in vehicles" :key="x.id">
+          <td>{{ x.registration }}</td>
+          <td>{{ x.model }}</td>
+          <td>{{ x.year }}</td>
+          <td>{{ x.customer }}</td>
+          <td>
+            <button v-if="can('customers') || !isStaff" @click="edit('vehicles', x)">Edit</button>
+            <button v-if="can('customers')" @click="remove('vehicles', x.id)">Delete</button>
+          </td>
+        </tr>
+      </table>
+    </div>
+
+    <!-- ---------- Parts and stock ---------- -->
+    <div v-if="tab === 'parts'">
+      <h2>Parts and stock</h2>
+      <form v-if="can('parts')" @submit.prevent="saveForm('parts')">
+        <input v-model="forms.parts.part_number" placeholder="Part number" required>
+        <input v-model="forms.parts.name" placeholder="Name" required>
+        <input v-model.number="forms.parts.price" type="number" step="0.01" min="0" placeholder="Price">
+        <input v-model.number="forms.parts.stock" type="number" min="0" placeholder="Stock">
+        <input v-model.number="forms.parts.reorder_level" type="number" min="0"
+          placeholder="Re-order level">
+        <br>
+        Substitute for:
+        <select v-model="forms.parts.substitute_for">
+          <option value="">(this is an original part)</option>
+          <option v-for="p in originals" :key="p.id" :value="p.id">
+            {{ p.part_number }} {{ p.name }}</option>
+        </select>
+        <input v-model="forms.parts.supplier" placeholder="Supplier">
+        <button>{{ forms.parts.id ? 'Update' : 'Add part' }}</button>
+        <button type="button" @click="forms.parts = {}">Clear</button>
+      </form>
+      <table>
+        <tr><th>Part no.</th><th>Name</th><th>Price</th><th>Stock</th><th>Re-order level</th>
+          <th>Substitute for</th><th>Supplier</th><th></th></tr>
+        <tr v-for="p in parts" :key="p.id">
+          <td>{{ p.part_number }}</td>
+          <td>{{ p.name }}</td>
+          <td>{{ money(p.price) }}</td>
+          <td :class="{ warn: p.stock <= p.reorder_level }">{{ p.stock }}</td>
+          <td>{{ p.reorder_level }}</td>
+          <td>{{ p.original_number }}</td>
+          <td>{{ p.supplier }}</td>
+          <td>
+            <button v-if="can('parts')" @click="edit('parts', p)">Edit</button>
+            <button v-if="can('parts')" @click="orderPart(p)">Re-order</button>
+          </td>
+        </tr>
+      </table>
+
+      <h3>Supplier orders</h3>
+      <table>
+        <tr><th>No.</th><th>Date</th><th>Part</th><th>Qty</th><th>Supplier</th>
+          <th>Received</th><th>Supplier paid</th><th></th></tr>
+        <tr v-for="o in orders" :key="o.id">
+          <td>{{ o.id }}</td>
+          <td>{{ o.order_date }}</td>
+          <td>{{ o.part_number }} {{ o.name }}</td>
+          <td>{{ o.quantity }}</td>
+          <td>{{ o.supplier }}</td>
+          <td>{{ o.received ? 'Yes' : 'No' }}</td>
+          <td>{{ o.paid ? 'Yes' : 'No' }}</td>
+          <td>
+            <button v-if="can('parts') && !o.received"
+              @click="save('PUT', '/orders/' + o.id + '/receive')">Mark received</button>
+            <button v-if="can('parts') && !o.paid"
+              @click="save('PUT', '/orders/' + o.id + '/pay')">Pay supplier</button>
+          </td>
+        </tr>
+      </table>
+    </div>
+
+    <!-- ---------- Reports ---------- -->
+    <div v-if="tab === 'reports'">
+      <h2>Reports</h2>
+
+      <h3>Weekly report: work carried out and man-hours</h3>
+      Week starting: <input v-model="weekFrom" type="date">
+      <button @click="runWeekly">Run</button>
+      <div v-if="weekly">
+        <p>Seven days from {{ weekly.from }}</p>
+        <table>
+          <tr><th>Service</th><th>Completed</th><th>Vehicle</th><th>Request</th>
+            <th>Summary of work</th><th>Man-hours</th></tr>
+          <tr v-for="r in weekly.rows" :key="r.id">
+            <td>{{ r.id }}</td>
+            <td>{{ r.completed_date }}</td>
+            <td>{{ r.registration }}</td>
+            <td>{{ r.description }}</td>
+            <td>{{ r.summary }}</td>
+            <td>{{ r.hours }}</td>
+          </tr>
+          <tr><th colspan="5">Total man-hours</th><th>{{ weekly.totalHours }}</th></tr>
+        </table>
+      </div>
+
+      <h3>Monthly report: works under guarantee</h3>
+      Month: <input v-model="month" type="month">
+      <button @click="runGuarantee">Run</button>
+      <div v-if="guarantee">
+        <p>Month: {{ guarantee.month }}</p>
+        <table>
+          <tr><th>Service</th><th>Date fitted</th><th>Vehicle</th><th>Part no.</th>
+            <th>Part</th><th>Qty</th><th>Value not charged</th></tr>
+          <tr v-for="r in guarantee.rows" :key="r.id">
+            <td>{{ r.service_id }}</td>
+            <td>{{ r.fitted_date }}</td>
+            <td>{{ r.registration }}</td>
+            <td>{{ r.part_number }}</td>
+            <td>{{ r.name }}</td>
+            <td>{{ r.quantity }}</td>
+            <td>{{ money(r.unit_price * r.quantity) }}</td>
+          </tr>
+        </table>
+        <p v-if="!guarantee.rows.length">No guarantee work this month.</p>
+      </div>
+    </div>
+
+    <!-- ---------- Employees ---------- -->
+    <div v-if="tab === 'employees'">
+      <h2>Employee registration</h2>
+      <form @submit.prevent="saveForm('employees')">
+        <input v-model="forms.employees.name" placeholder="Name" required>
+        <input v-model="forms.employees.username" placeholder="Username" required>
+        <input v-model="forms.employees.password" type="password" placeholder="Password" required>
+        Role:
+        <select v-model="forms.employees.role" required>
+          <option v-for="r in roles" :key="r">{{ r }}</option>
+        </select>
+        Access:
+        <select v-model="forms.employees.access" required>
+          <option v-for="(label, key) in accessLevels" :key="key" :value="key">{{ label }}</option>
+        </select>
+        <button>Register employee</button>
+      </form>
+      <table>
+        <tr><th>Name</th><th>Username</th><th>Role</th><th>Access level</th><th></th></tr>
+        <tr v-for="e in employees" :key="e.id">
+          <td>{{ e.name }}</td>
+          <td>{{ e.username }}</td>
+          <td>{{ e.role }}</td>
+          <td>{{ accessLevels[e.access] }}</td>
+          <td><button @click="remove('employees', e.id)">Delete</button></td>
+        </tr>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
